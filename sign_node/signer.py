@@ -33,13 +33,19 @@ from sign_node.config import (
     GPG_SCENARIO_TEMPLATE,
     COMMUNITY_KEY_SUFFIX,
 )
-from sign_node.errors import SignError
+from sign_node.errors import ConfigurationError, SignError
 from sign_node.utils.file_utils import (
-    download_file,
+    download_http_file_checked,
     hash_file,
     safe_mkdir,
 )
 from sign_node.utils.codenotary import Codenotary
+from sign_node.utils.validation import (
+    parse_allowed_origins,
+    validate_download_url,
+    validate_id,
+    validate_package_file_name,
+)
 from sign_node.uploaders.pulp import PulpRpmUploader
 from sign_node.package_sign import sign_rpm_packages
 
@@ -80,6 +86,18 @@ class Signer(object):
         }
         if config.development_mode:
             self.__download_credentials['no_ssl_verify'] = True
+        # Packages are downloaded from Pulp only, a task cannot make the
+        # node fetch an arbitrary URL or a local file
+        try:
+            self.__allowed_download_origins = parse_allowed_origins(
+                [self.__config.pulp_host]
+                + list(self.__config.allowed_download_origins or [])
+            )
+        except ValueError as err:
+            raise ConfigurationError(
+                f"'pulp_host' and 'allowed_download_origins' must be "
+                f"http(s) URLs: {err}"
+            ) from None
         self.__notar_enabled = self.__config.codenotary_enabled
         if self.__notar_enabled:
             self.__notary = Codenotary(
@@ -448,20 +466,23 @@ class Signer(object):
         pkg_verification_mapping = {}
 
         def download_package(pkg: dict):
-            package_type = package.get('type', 'rpm')
+            package_type = pkg.get('type', 'rpm')
             if package_type in ('deb', 'dsc'):
                 download_dir = debs_dir
             else:
                 download_dir = rpms_dir
             pkg_path = self._download_package(download_dir, pkg)
-            if self.__notar_enabled and pkg.get('cas_hash'):
-                verification = self.__notary.verify_artifact(pkg_path)
-                if not verification:
-                    raise SignError(f'Package {pkg} cannot be verified')
-                pkg_verification_mapping[pkg_path] = verification
+            if self.__notar_enabled:
+                pkg_verification_mapping[pkg_path] = self._verify_cas_hash(
+                    pkg, pkg_path
+                )
             return pkg, (pkg['id'], pkg['name'], pkg_path)
 
         stats = {'sign_task_start_time': str(datetime.utcnow())}
+        # the task id names a directory that is removed afterwards
+        task_dir = self.__working_dir_path.joinpath(
+            validate_id(task['id'], 'task id')
+        )
         pgp_keyid = task['keyid']
         require_files_platforms = set(
             self.__config.require_files_signature_platforms or []
@@ -469,7 +490,6 @@ class Signer(object):
         sign_files = task.get('sign_files', False)
         pgp_key_password = self.__password_db.get_password(pgp_keyid)
         fingerprint = self.__password_db.get_fingerprint(pgp_keyid)
-        task_dir = self.__working_dir_path.joinpath(str(task['id']))
         rpms_dir = task_dir.joinpath('rpms')
         debs_dir = task_dir.joinpath('debs')
         downloaded = []
@@ -710,8 +730,65 @@ class Signer(object):
         )
         return self.__pulp_uploader.upload_single_file(file_path)
 
+    def _verify_cas_hash(self, package: dict, package_path: str) -> dict:
+        """
+        Checks that the downloaded file is the one the task names by its
+        CAS hash, and that it is notarized. Returns the notarization record.
+
+        Raises
+        ------
+        SignError
+            If the task carries no CAS hash, the file is not notarized or
+            the notarized hash differs from the task's one.
+        """
+        cas_hash = package.get('cas_hash')
+        if not cas_hash or not isinstance(cas_hash, str):
+            raise SignError(
+                f'Package {package["name"]} has no CAS hash, it cannot be '
+                f'verified'
+            )
+        verification = self.__notary.verify_artifact(package_path)
+        if not verification:
+            raise SignError(f'Package {package} cannot be verified')
+        notarized_hash = (verification.get('value') or {}).get('Hash')
+        if (
+            not isinstance(notarized_hash, str)
+            or notarized_hash.lower() != cas_hash.lower()
+        ):
+            raise SignError(
+                f'Package {package["name"]} does not match its CAS hash: '
+                f'expected {cas_hash}, notarized {notarized_hash}'
+            )
+        return verification
+
     @staticmethod
-    def _download_package(download_dir, package, try_count=3):
+    def _verify_checksum(package: dict, package_path: str):
+        """
+        Checks the downloaded file against the checksum in the task, when
+        the task carries one.
+
+        Raises
+        ------
+        SignError
+            If the checksum type is not supported or the checksum differs.
+        """
+        expected = package.get('checksum')
+        if not expected:
+            return
+        checksum_type = str(package.get('checksum_type') or 'sha256').lower()
+        if checksum_type != 'sha256' or not isinstance(expected, str):
+            raise SignError(
+                f'Unsupported checksum for package {package["name"]}: '
+                f'{checksum_type}'
+            )
+        actual = hash_file(package_path, hash_type='sha256')
+        if actual != expected.lower():
+            raise SignError(
+                f'Checksum does not match for package {package["name"]}: '
+                f'expected {expected}, got {actual}'
+            )
+
+    def _download_package(self, download_dir, package, try_count=3):
         """
         Downloads the specified package from the Build System server and checks
         the download file checksum.
@@ -732,23 +809,45 @@ class Signer(object):
 
         Raises
         ------
-        castor.errors.ConnectionError
-            If the package download is failed.
+        SignError
+            If the package name, id or download URL is not acceptable.
+        Exception
+            If the package download is failed or its checksum differs.
         """
-        package_dir = os.path.join(download_dir, str(package['id']))
+        package_name = validate_package_file_name(
+            package['name'], package.get('type', 'rpm')
+        )
+        package_id = validate_id(package['id'], 'package id')
+        package_dir = os.path.join(download_dir, package_id)
+
+        def check_url(url):
+            return validate_download_url(url, self.__allowed_download_origins)
+
+        download_url = check_url(package['download_url'])
         safe_mkdir(package_dir)
-        package_path = os.path.join(package_dir, package['name'])
-        download_url = package['download_url']
+        package_path = os.path.join(package_dir, package_name)
+        # nothing on the way, a symbolic link included, may lead elsewhere
+        expected_path = os.path.join(
+            os.path.realpath(download_dir), package_id, package_name
+        )
+        if os.path.realpath(package_path) != expected_path:
+            raise SignError(
+                f'Package path {package_path} is outside of {download_dir}'
+            )
         last_exc = None
         for i in range(1, try_count + 1):
             logging.debug('Downloading %s %d/%d', download_url, i, try_count)
             try:
-                download_file(download_url, package_path)
-                # FIXME: check checksum later
-                # checksum = hash_file(package_path, get_hasher('sha256'))
-                # if checksum != package['checksum']:
-                #     raise ValueError(f'Checksum does not match for {download_url}.')
+                download_http_file_checked(
+                    download_url, package_path, url_validator=check_url
+                )
+                self._verify_checksum(package, package_path)
                 return package_path
+            except SignError:
+                # a refused URL or a wrong checksum will not change
+                if os.path.exists(package_path):
+                    os.unlink(package_path)
+                raise
             except Exception as e:
                 last_exc = e
                 logging.error(

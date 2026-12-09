@@ -41,6 +41,7 @@ __all__ = [
     "urljoin_path",
     "touch_file",
     "download_file",
+    "download_http_file_checked",
     "copy_dir_recursive",
     "is_gzip_file",
 ]
@@ -468,6 +469,99 @@ def http_file_download(
     real_url = urllib.parse.unquote(curl.getinfo(pycurl.EFFECTIVE_URL))
     curl.close()
     return real_url
+
+
+HTTP_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+def download_http_file_checked(
+    url,
+    dst,
+    url_validator,
+    timeout=300,
+    max_redirects=5,
+):
+    """
+    Downloads an http(s) URL to the ``dst`` file path.
+
+    Unlike ``download_file``, the data goes to a temporary file next to
+    ``dst`` that replaces ``dst`` only after a 200 response, redirects are
+    followed here instead of by libcurl, and every URL requested, the
+    first one included, must pass ``url_validator``.
+
+    Parameters
+    ----------
+    url : str
+        URL to download.
+    dst : str
+        Destination file path.
+    url_validator : callable
+        Called with every URL before it is requested, raises an exception
+        to refuse it.
+    timeout : int
+        Maximum time a request is allowed to take (seconds).
+    max_redirects : int
+        Maximum number of redirects to follow.
+
+    Returns
+    -------
+    str
+        The destination file path.
+    """
+    tmp_fd, tmp_path = tempfile.mkstemp(
+        dir=os.path.dirname(dst) or '.', prefix='.download-'
+    )
+    try:
+        with open(tmp_fd, 'wb') as fd:
+            current_url = url
+            for _ in range(max_redirects + 1):
+                url_validator(current_url)
+                fd.seek(0)
+                fd.truncate()
+                status_code, location = _http_request(
+                    current_url, fd, timeout
+                )
+                if status_code == 200:
+                    break
+                if status_code in HTTP_REDIRECT_CODES and location:
+                    current_url = location
+                    continue
+                raise Exception(
+                    f'cannot download {current_url}: '
+                    f'{status_code} status code'
+                )
+            else:
+                raise Exception(f'cannot download {url}: too many redirects')
+        # mkstemp makes the file private, keep the usual package mode
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+    return dst
+
+
+def _http_request(url, fd, timeout):
+    """
+    Makes one GET request without following redirects, writes the body
+    to ``fd`` and returns the status code and the redirect target.
+    """
+    curl = pycurl.Curl()
+    try:
+        curl.setopt(pycurl.URL, str(url))
+        curl.setopt(pycurl.WRITEDATA, fd)
+        curl.setopt(pycurl.FOLLOWLOCATION, 0)
+        curl.setopt(pycurl.CONNECTTIMEOUT, 120)
+        curl.setopt(pycurl.TIMEOUT, timeout)
+        curl.perform()
+        status_code = curl.getinfo(pycurl.RESPONSE_CODE)
+        location = None
+        if status_code in HTTP_REDIRECT_CODES:
+            location = curl.getinfo(pycurl.REDIRECT_URL)
+        return status_code, location
+    finally:
+        curl.close()
 
 
 def ftp_file_download(url, fd):

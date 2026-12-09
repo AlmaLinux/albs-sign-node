@@ -64,6 +64,7 @@ class SignNodeConfig(BaseConfig):
             "node_id": self.generate_node_id(postfix=".sign"),
             "working_dir": "/srv/alternatives/sign_node",
             "pulp_host": DEFAULT_PULP_HOST,
+            "allowed_download_origins": [],
             "pulp_user": DEFAULT_PULP_USER,
             "pulp_password": DEFAULT_PULP_PASSWORD,
             "pulp_chunk_size": DEFAULT_PULP_CHUNK_SIZE,
@@ -103,6 +104,12 @@ class SignNodeConfig(BaseConfig):
             "working_dir": {"type": "string", "required": True,
                             "coerce": normalize_path},
             "pulp_host": {"type": "string", "nullable": False},
+            # http(s) origins packages may be downloaded from besides
+            # 'pulp_host', e.g. a separate Pulp content host
+            "allowed_download_origins": {
+                "type": "list", "required": False,
+                "schema": {"type": "string"},
+            },
             "pulp_user": {"type": "string", "nullable": False},
             "pulp_password": {"type": "string", "nullable": False},
             "pulp_chunk_size": {"type": "integer", "nullable": False},

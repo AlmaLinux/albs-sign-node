@@ -162,3 +162,127 @@ class TestFileUtils(TestCase):
             dst_file = file_utils.download_file(file_url, '/dst-file.dat')
         assert dst_file == '/dst-file.dat'
         assert os.path.exists(dst_file)
+
+
+class FakeCurl:
+    """
+    pycurl.Curl stand-in that answers every request with the next of
+    ``responses``: (status code, body, redirect URL).
+    """
+
+    def __init__(self, responses, requested):
+        self.responses = responses
+        self.requested = requested
+        self.options = {}
+
+    def setopt(self, option, value):
+        self.options[option] = value
+
+    def perform(self):
+        self.requested.append(self.options[pycurl.URL])
+        self.status, body, self.location = self.responses.pop(0)
+        self.options[pycurl.WRITEDATA].write(body)
+
+    def getinfo(self, info):
+        if info == pycurl.RESPONSE_CODE:
+            return self.status
+        if info == pycurl.REDIRECT_URL:
+            return self.location
+        raise AssertionError(f'unexpected getinfo {info}')
+
+    def close(self):
+        pass
+
+
+class TestDownloadHttpFileChecked(TestCase):
+
+    def setUp(self):
+        self.setUpPyfakefs()
+        self.fs.create_dir('/dst')
+        self.requested = []
+
+    @staticmethod
+    def only_pulp(url):
+        if not url.startswith('http://pulp/'):
+            raise ValueError(f'refused {url}')
+
+    def download(self, *responses, max_redirects=5):
+        responses = list(responses)
+
+        def make_curl():
+            curl = FakeCurl(responses, self.requested)
+            self.curl = curl
+            return curl
+
+        with patch(
+            'sign_node.utils.file_utils.pycurl.Curl', side_effect=make_curl
+        ):
+            return file_utils.download_http_file_checked(
+                'http://pulp/a.rpm',
+                '/dst/a.rpm',
+                url_validator=self.only_pulp,
+                max_redirects=max_redirects,
+            )
+
+    def assert_untouched(self):
+        with open('/dst/a.rpm', 'rb') as fd:
+            assert fd.read() == b'old'
+        # no temporary file is left behind
+        assert os.listdir('/dst') == ['a.rpm']
+
+    def test_success(self):
+        assert self.download((200, b'package', None)) == '/dst/a.rpm'
+        with open('/dst/a.rpm', 'rb') as fd:
+            assert fd.read() == b'package'
+        assert os.listdir('/dst') == ['a.rpm']
+        assert os.stat('/dst/a.rpm').st_mode & 0o777 == 0o644
+        # libcurl does not follow redirects on its own
+        assert self.curl.options[pycurl.FOLLOWLOCATION] == 0
+
+    def test_error_status_keeps_destination(self):
+        self.fs.create_file('/dst/a.rpm', contents=b'old')
+        for status in (404, 500, 206, 304):
+            with self.assertRaises(Exception):
+                self.download((status, b'error page', None))
+            self.assert_untouched()
+
+    def test_redirect_on_allowed_host(self):
+        self.download(
+            (302, b'', 'http://pulp/b.rpm'),
+            (301, b'moved', 'http://pulp/c.rpm'),
+            (200, b'package', None),
+        )
+        assert self.requested == [
+            'http://pulp/a.rpm',
+            'http://pulp/b.rpm',
+            'http://pulp/c.rpm',
+        ]
+        with open('/dst/a.rpm', 'rb') as fd:
+            assert fd.read() == b'package'
+
+    def test_redirect_off_allowed_host(self):
+        self.fs.create_file('/dst/a.rpm', contents=b'old')
+        for target in ('http://evil/a.rpm', 'file:///etc/shadow'):
+            with self.assertRaises(ValueError):
+                self.download((302, b'', target), (200, b'evil', None))
+            assert self.requested[-1] == 'http://pulp/a.rpm'
+            self.assert_untouched()
+
+    def test_too_many_redirects(self):
+        self.fs.create_file('/dst/a.rpm', contents=b'old')
+        with self.assertRaises(Exception):
+            self.download(
+                (302, b'', 'http://pulp/a.rpm'),
+                (302, b'', 'http://pulp/a.rpm'),
+                max_redirects=1,
+            )
+        self.assert_untouched()
+
+    def test_first_url_is_checked(self):
+        with self.assertRaises(ValueError):
+            with patch('sign_node.utils.file_utils.pycurl.Curl') as curl:
+                file_utils.download_http_file_checked(
+                    'file:///etc/shadow', '/dst/a.rpm', self.only_pulp
+                )
+        curl.assert_not_called()
+        assert os.listdir('/dst') == []
