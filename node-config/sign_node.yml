@@ -20,6 +20,11 @@ is_community_sign_node: true
 #   Optional: restrict the lookup to a single collection (real UUID only).
 #   bitwarden_collection_id: <uuid>
 
+# Packages are downloaded over http(s) only, from the host and port of
+# 'pulp_host'. If Pulp serves content from another host, list it here.
+#   allowed_download_origins:
+#     - https://pulp-content.example.com
+
 # Platforms whose packages must carry file (IMA) signatures. For sign tasks
 # touching a listed platform, file signing is forced even when the task
 # payload says otherwise, and the task fails if any signed package with

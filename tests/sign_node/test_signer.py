@@ -1,3 +1,4 @@
+import hashlib
 import os
 import stat
 from pathlib import Path
@@ -404,3 +405,237 @@ class TestReportSignedBuild(TestCase):
         with self.assertRaises(requests.ReadTimeout):
             self.report(*errors)
         assert self.call_master.call_count == REPORT_RETRIES + 1
+
+
+class TestDownloadPackage(TestCase):
+    """
+    The package name, id and download URL come from a build node, they
+    must not let a task write outside of the task directory or make the
+    node fetch something other than a package from Pulp.
+    """
+
+    def setUp(self):
+        self.setUpPyfakefs()
+        self.fs.create_dir('/work/rpms')
+        self.signer = Signer(SignNodeConfig(), MagicMock(), None)
+
+    @staticmethod
+    def package(**fields):
+        package = {
+            'id': 7,
+            'name': 'bash-5.1.8-9.el9.x86_64.rpm',
+            'type': 'rpm',
+            'download_url': 'http://pulp/pulp/content/r/Packages/b/bash.rpm',
+        }
+        package.update(fields)
+        return package
+
+    def download(self, package, body=b'package'):
+        def fake_download(url, dst, url_validator):
+            url_validator(url)
+            with open(dst, 'wb') as fd:
+                fd.write(body)
+            return dst
+
+        with patch(
+            'sign_node.signer.download_http_file_checked',
+            side_effect=fake_download,
+        ) as download:
+            path = self.signer._download_package('/work/rpms', package)
+        return path, download
+
+    def assert_refused(self, package):
+        with patch('sign_node.signer.download_http_file_checked') as download:
+            with self.assertRaises(SignError):
+                self.signer._download_package('/work/rpms', package)
+        download.assert_not_called()
+
+    def test_download(self):
+        path, download = self.download(self.package())
+        assert path == '/work/rpms/7/bash-5.1.8-9.el9.x86_64.rpm'
+        assert download.call_args.args == (
+            'http://pulp/pulp/content/r/Packages/b/bash.rpm',
+            path,
+        )
+
+    def test_bad_names_are_refused(self):
+        for name in (
+            '../../../etc/cron.d/x.rpm',
+            '/etc/cron.d/x.rpm',
+            'x$(touch pwned).rpm',
+            'x;touch pwned;.rpm',
+            '-D.rpm',
+            '.x.rpm',
+            'x y.rpm',
+            'x.sh',
+        ):
+            self.assert_refused(self.package(name=name))
+        assert os.listdir('/work/rpms') == []
+
+    def test_bad_ids_are_refused(self):
+        for package_id in ('../..', '/tmp', '1/../2', None):
+            self.assert_refused(self.package(id=package_id))
+
+    def test_bad_urls_are_refused(self):
+        for url in (
+            'file:///etc/shadow',
+            '/etc/shadow',
+            'ftp://pulp/x.rpm',
+            'http://evil.example.com/x.rpm',
+            'http://user:pass@pulp/x.rpm',
+        ):
+            self.assert_refused(self.package(download_url=url))
+
+    def test_symbolic_links_are_refused(self):
+        # a package dir that resolves elsewhere is not written to
+        self.fs.create_dir('/elsewhere')
+        self.fs.create_symlink('/work/rpms/7', '/elsewhere')
+        self.assert_refused(self.package(id=7))
+        # neither is a package file that is a link
+        self.fs.create_dir('/work/rpms/8')
+        self.fs.create_symlink(
+            '/work/rpms/8/bash-5.1.8-9.el9.x86_64.rpm', '/etc/passwd'
+        )
+        self.assert_refused(self.package(id=8))
+
+    def test_extra_download_origin(self):
+        signer = Signer(
+            SignNodeConfig(
+                allowed_download_origins=['https://content.example.com'],
+            ),
+            MagicMock(),
+            None,
+        )
+        self.signer = signer
+        self.download(
+            self.package(download_url='https://content.example.com/x.rpm')
+        )
+        self.download(self.package(id=8))
+        self.assert_refused(
+            self.package(id=9, download_url='https://evil.example.com/x.rpm')
+        )
+
+    def test_checksum(self):
+        sha256 = hashlib.sha256(b'package').hexdigest()
+        self.download(self.package(checksum=sha256))
+        self.download(self.package(id=8, checksum=sha256.upper()))
+        self.download(
+            self.package(id=9, checksum=sha256, checksum_type='SHA256')
+        )
+
+    def test_checksum_mismatch(self):
+        sha256 = hashlib.sha256(b'other').hexdigest()
+        with self.assertRaises(SignError):
+            self.download(self.package(checksum=sha256))
+        # the file that failed the check is not kept
+        assert os.listdir('/work/rpms/7') == []
+
+        with self.assertRaises(SignError):
+            self.download(self.package(id=8, checksum=sha256,
+                                       checksum_type='md5'))
+
+
+class TestVerifyCasHash(TestCase):
+
+    def setUp(self):
+        self.setUpPyfakefs()
+        self.fs.create_file('/work/a.rpm', contents=b'package')
+        config = SignNodeConfig(
+            immudb_username='user', immudb_password='password'
+        )
+        with patch('sign_node.signer.Codenotary') as codenotary:
+            self.signer = Signer(config, MagicMock(), None)
+        self.notary = codenotary.return_value
+
+    def verify(self, cas_hash, notarized):
+        self.notary.verify_artifact.return_value = notarized
+        package = {'id': 1, 'name': 'a.rpm', 'cas_hash': cas_hash}
+        return self.signer._verify_cas_hash(package, '/work/a.rpm')
+
+    def test_matching_hash(self):
+        record = {'value': {'Hash': 'abc123'}, 'verified': True}
+        assert self.verify('abc123', record) is record
+        self.notary.verify_artifact.assert_called_once_with('/work/a.rpm')
+
+    def test_missing_hash(self):
+        for cas_hash in (None, '', 123):
+            with self.assertRaises(SignError):
+                self.verify(cas_hash, {'value': {'Hash': 'abc123'}})
+
+    def test_not_notarized(self):
+        with self.assertRaises(SignError):
+            self.verify('abc123', {})
+
+    def test_other_hash(self):
+        # the file is notarized, but it is not the one the task names
+        for record in (
+            {'value': {'Hash': 'def456'}},
+            {'value': {}},
+            {'value': None},
+        ):
+            with self.assertRaises(SignError):
+                self.verify('abc123', record)
+
+    def test_sign_build_checks_every_package(self):
+        self.notary.verify_artifact.return_value = {
+            'value': {'Hash': 'def456'}
+        }
+        task = {
+            'id': 6,
+            'build_id': 14,
+            'keyid': 'AABBCCDD11223344',
+            'packages': [{
+                'id': 1,
+                'name': 'a.rpm',
+                'type': 'rpm',
+                'cas_hash': 'abc123',
+                'download_url': 'http://pulp/a.rpm',
+            }],
+        }
+        with (
+            patch.object(Signer, '_report_signed_build') as report,
+            patch.object(
+                Signer, '_download_package', return_value='/work/a.rpm'
+            ),
+            patch('sign_node.signer.sign_rpm_packages') as sign,
+        ):
+            self.signer._sign_build(task)
+        payload = report.call_args.args[1]
+        assert payload['success'] is False
+        assert 'does not match its CAS hash' in payload['error_message']
+        sign.assert_not_called()
+
+
+class TestSignBuildTaskId(TestCase):
+
+    def setUp(self):
+        self.setUpPyfakefs()
+        self.signer = Signer(SignNodeConfig(), MagicMock(), None)
+
+    def test_bad_task_id(self):
+        # the task directory is removed at the end, it must stay in place
+        task = {
+            'id': '../..',
+            'build_id': 14,
+            'keyid': 'AABBCCDD11223344',
+            'packages': [],
+        }
+        with (
+            patch.object(Signer, '_report_signed_build') as report,
+            patch('sign_node.signer.shutil.rmtree') as rmtree,
+        ):
+            with self.assertRaises(SignError):
+                self.signer._sign_build(task)
+        rmtree.assert_not_called()
+        report.assert_not_called()
+
+
+def test_bad_download_origin_config():
+    from sign_node.errors import ConfigurationError
+
+    for options in (
+        {'pulp_host': 'pulp.internal:24817'},
+        {'allowed_download_origins': ['content.example.com']},
+    ):
+        with pytest.raises(ConfigurationError):
+            Signer(SignNodeConfig(**options), MagicMock(), None)

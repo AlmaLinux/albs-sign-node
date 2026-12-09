@@ -5,6 +5,8 @@ RPM packages signing functions.
 import contextlib
 import logging
 import os
+import re
+import shlex
 import tempfile
 import threading
 import time
@@ -38,6 +40,22 @@ class PackageSignError(Exception):
 SIGN_RETRY_DELAY = 5
 _scdaemon_lock = threading.Lock()
 _scdaemon_restarts = 0
+_KEYID_RE = re.compile(r'^(0x)?[0-9A-Fa-f]{8,40}$')
+_REDACTED = '********'
+
+
+def _redact_output(output, password: str) -> str:
+    """
+    Returns the terminal output of a signing command without the key
+    passphrase, in case the terminal echoed it back.
+    """
+    if output is None:
+        return ''
+    if isinstance(output, bytes):
+        output = output.decode('utf-8', errors='replace')
+    if password:
+        output = output.replace(password, _REDACTED)
+    return output
 
 
 def _restart_scdaemon(seen_restarts: int):
@@ -106,8 +124,9 @@ def sign_rpm_package(
 
     Parameters
     ----------
-    path : str
-        RPM (or source RPM) package path.
+    path : str or list
+        RPM (or source RPM) package path, several space-separated paths
+        or a list of paths.
     keyid : str
         PGP key keyid.
     password : str
@@ -134,15 +153,28 @@ def sign_rpm_package(
     PackageSignError
         If an error occurred.
     """
-    sign_cmd_parts = ['rpmsign', '--rpmv3', '--resign']
+    if isinstance(path, str):
+        # several packages may be given as one space-separated string
+        pkg_paths = [pkg_path for pkg_path in path.split(' ') if pkg_path]
+    else:
+        pkg_paths = list(path)
+    if not pkg_paths:
+        raise PackageSignError('No package to sign')
+    for pkg_path in pkg_paths:
+        # rpmsign would take such a path for an option
+        if not isinstance(pkg_path, str) or pkg_path.startswith('-'):
+            raise PackageSignError(f'Invalid package path: {pkg_path!r}')
+    # the key id goes into an rpm macro, where '%' would be expanded
+    if not isinstance(keyid, str) or not _KEYID_RE.match(keyid):
+        raise PackageSignError(f'Invalid PGP key id: {keyid!r}')
+    # rpmsign is started without a shell, every argument is passed as is
+    sign_args = ['--rpmv3', '--resign']
     if sign_files:
-        sign_cmd_parts.extend(
-            ['--signfiles', '--fskpath', sign_files_cert_path]
-        )
-    sign_cmd_parts.extend(['-D', f"'_gpg_name {keyid}'", path])
-    sign_cmd = ' '.join(sign_cmd_parts)
-    final_cmd = f'/bin/bash -c "{sign_cmd}"'
-    pkg_paths = path.split(' ')
+        sign_args.extend(['--signfiles', '--fskpath', sign_files_cert_path])
+    sign_args.extend(['-D', f'_gpg_name {keyid}'])
+    sign_args.extend(pkg_paths)
+    # for the log messages only
+    final_cmd = shlex.join(['rpmsign', *sign_args])
     if delete_old_signatures:
         _delete_signatures(pkg_paths)
     locks = contextlib.nullcontext()
@@ -156,7 +188,8 @@ def sign_rpm_package(
         for attempt in range(1, retries + 2):
             seen_restarts = _scdaemon_restarts
             out, status = pexpect.run(
-                command=final_cmd,
+                command='rpmsign',
+                args=sign_args,
                 events={"Enter passphrase:.*": f"{password}\r"},
                 env={"LC_ALL": "en_US.UTF-8"},
                 timeout=100000,
@@ -172,24 +205,30 @@ def sign_rpm_package(
                 attempt,
                 retries + 1,
                 final_cmd,
-                out,
+                _redact_output(out, password),
             )
             _restart_scdaemon(seen_restarts)
             time.sleep(SIGN_RETRY_DELAY * attempt)
     if status is None:
-        message = (
-            f"The RPM signing command is failed with timeout."
-            f"\nCommand: {final_cmd}\nOutput:\n{out}"
+        logging.error(
+            'The RPM signing command is failed with timeout.'
+            '\nCommand: %s\nOutput:\n%s',
+            final_cmd,
+            _redact_output(out, password),
         )
-        logging.error(message)
-        raise PackageSignError(message)
+        # the message is reported to the web server, the terminal output
+        # of the session that received the passphrase stays in the log
+        raise PackageSignError(
+            f'The RPM signing command is failed with timeout.'
+            f'\nCommand: {final_cmd}'
+        )
     if status != 0:
         logging.error(
             "The RPM signing command is failed with %s exit code."
             "\nCommand: %s\nOutput:\n%s.\nTraceback: %s",
             status,
             final_cmd,
-            out,
+            _redact_output(out, password),
             traceback.format_exc(),
         )
         raise PackageSignError(
@@ -337,7 +376,8 @@ def sign_rpm_packages(
                 )
             return key_pool.submit(
                 sign_rpm_package,
-                path,
+                # a list, a path is not split on its spaces
+                [path],
                 keyid,
                 password,
                 delete_old_signatures=False,

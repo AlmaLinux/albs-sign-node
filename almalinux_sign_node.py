@@ -53,6 +53,8 @@ def init_sentry(config: SignNodeConfig):
         dsn=config.sentry_dsn,
         traces_sample_rate=config.sentry_traces_sample_rate,
         environment=config.sentry_environment,
+        # stack frames hold the PGP key passphrases in local variables
+        include_local_variables=False,
     )
 
 
